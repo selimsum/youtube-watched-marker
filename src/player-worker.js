@@ -9,6 +9,7 @@
 
   const extensionApi = getExtensionApi();
   let activeRun = false;
+  let currentItemId = null;
   let runStartedAt = 0;
 
   const SKIP_BUTTON_SELECTOR = [
@@ -245,10 +246,11 @@
     return new Error(`foreground-assist-playback-did-not-advance-${snapshot}`);
   }
 
-  async function requestFocusAssist() {
+  async function requestFocusAssist(itemId = currentItemId) {
     try {
       await extensionApi.runtime.sendMessage({
-        type: "focus-worker-tab"
+        type: "focus-worker-tab",
+        itemId
       });
       return true;
     } catch {
@@ -345,10 +347,11 @@
     return false;
   }
 
-  async function releaseFocusAssist() {
+  async function releaseFocusAssist(itemId = currentItemId) {
     try {
       await extensionApi.runtime.sendMessage({
-        type: "release-worker-tab"
+        type: "release-worker-tab",
+        itemId
       });
     } catch {
       // The worker tab may be closing.
@@ -384,11 +387,43 @@
     }
   }
 
+  async function advancePlaybackForDuration(video, playbackSeconds, itemId, allowControlClick) {
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt < playbackSeconds * 1000) {
+      if (video.ended) {
+        break;
+      }
+
+      if (video.paused) {
+        const restart = await startPlayback(video, 2500);
+
+        if (!restart.ok && allowControlClick) {
+          await clickYouTubePlayControls(video, itemId);
+        }
+      }
+
+      await delay(500);
+    }
+
+    video.pause();
+  }
+
   async function playMuted(video, playbackSeconds, itemId) {
     prepareVideoForMutedAutoplay(video);
     await handleAdIfPresent(itemId, 15000);
 
-    const focused = await requestFocusAssist();
+    await reportStatus(itemId, "starting-playback-unfocused");
+    const unfocusedStart = await startPlayback(video, 2500);
+
+    if (await waitForPlaybackProgress(video, unfocusedStart.ok ? 1500 : 500)) {
+      await reportStatus(itemId, "unfocused-playback-confirmed");
+      await reportStatus(itemId, "playback-advancing");
+      await advancePlaybackForDuration(video, playbackSeconds, itemId, false);
+      return "worker-window";
+    }
+
+    const focused = await requestFocusAssist(itemId);
     await reportStatus(itemId, focused ? "foreground-assist-started" : "foreground-assist-failed");
     await reportStatus(itemId, "starting-playback-focused");
     const focusedStart = await startPlayback(video, 5000);
@@ -415,34 +450,16 @@
     }
 
     if (!await waitForPlaybackProgress(video, 8000)) {
-      await releaseFocusAssist();
+      await releaseFocusAssist(itemId);
       throw createPlaybackAssistError(video);
     }
 
     await reportStatus(itemId, "foreground-playback-confirmed");
     await reportStatus(itemId, "foreground-assist-releasing");
-    await releaseFocusAssist();
+    await releaseFocusAssist(itemId);
     await reportStatus(itemId, "playback-advancing");
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < playbackSeconds * 1000) {
-      if (video.ended) {
-        break;
-      }
-
-      if (video.paused) {
-        const restart = await startPlayback(video, 2500);
-
-        if (!restart.ok) {
-          await clickYouTubePlayControls(video, itemId);
-        }
-      }
-
-      await delay(500);
-    }
-
-    video.pause();
-    await releaseFocusAssist();
+    await advancePlaybackForDuration(video, playbackSeconds, itemId, true);
+    await releaseFocusAssist(itemId);
 
     return "foreground-assisted";
   }
@@ -485,9 +502,11 @@
   extensionApi.runtime.onMessage.addListener((message) => {
     if (!message || message.type !== "start-watch-simulation") {
       if (message && message.type === "stop-watch-simulation") {
+        const stoppedItemId = currentItemId;
         stopAllVideos();
-        releaseFocusAssist().catch(() => {});
+        releaseFocusAssist(stoppedItemId).catch(() => {});
         activeRun = false;
+        currentItemId = null;
         runStartedAt = 0;
         return Promise.resolve({
           ok: true
@@ -505,12 +524,13 @@
     }
 
     activeRun = true;
+    currentItemId = message.itemId || null;
     runStartedAt = Date.now();
 
     runWatchSimulation(message)
       .then((result) => reportResult(message.itemId, result))
       .catch(async (error) => {
-        await releaseFocusAssist();
+        await releaseFocusAssist(message.itemId);
         await reportResult(message.itemId, {
           ok: false,
           error: error && error.message ? error.message : String(error)
@@ -518,6 +538,7 @@
       })
       .finally(() => {
         activeRun = false;
+        currentItemId = null;
         runStartedAt = 0;
       });
 

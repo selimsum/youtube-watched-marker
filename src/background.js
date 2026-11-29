@@ -43,6 +43,7 @@ let lastKnownWorkerBounds = null;
 let lastContentQueueStateKey = null;
 let lastWorkerAbortError = null;
 let pendingPreopenedWorker = null;
+let claimedPreopenedWorker = null;
 let queueProcessing = false;
 let queueProcessRequested = false;
 let backgroundStartPromise = null;
@@ -491,24 +492,46 @@ function beginPreopenWorker(workerUrl) {
     workerUrl,
     windowId: null,
     tabId: null,
+    tab: null,
+    requestedBounds: null,
+    createPromise: null,
     state: "pending"
   };
   pendingPreopenedWorker = record;
 
-  createWorkerWindow(workerUrl)
+  record.createPromise = getSettings()
+    .then((settings) => {
+      if (record.state === "closed" || settings.workerMode !== "window") {
+        if (pendingPreopenedWorker === record) {
+          pendingPreopenedWorker = null;
+        }
+        record.state = "closed";
+        return null;
+      }
+
+      return createWorkerWindow(workerUrl);
+    })
     .then((worker) => {
+      if (!worker) {
+        return null;
+      }
+
       record.windowId = worker.windowId;
+      record.tab = worker.tab || null;
       record.tabId = worker.tab && worker.tab.id;
+      record.requestedBounds = worker.requestedBounds || null;
 
       if (record.state === "closed") {
         return closeWorkerQuietly({
           windowId: record.windowId,
           tabId: record.tabId,
           ownsWindow: true
-        });
+        }).then(() => null);
       }
+
+      return worker;
     })
-    .catch(() => {});
+    .catch(() => null);
 
   // The content script claims or cancels within a few hundred ms of the click;
   // this only covers a click that never produced an enqueue message.
@@ -538,15 +561,44 @@ async function closePreopenedWorker() {
   }
 }
 
+async function closeClaimedPreopenedWorker() {
+  const record = claimedPreopenedWorker;
+
+  if (!record) {
+    return;
+  }
+
+  claimedPreopenedWorker = null;
+  record.state = "closed";
+
+  if (record.createPromise) {
+    await record.createPromise.catch(() => null);
+  }
+
+  if (record.windowId) {
+    await closeWorkerQuietly({
+      windowId: record.windowId,
+      tabId: record.tabId,
+      ownsWindow: true
+    });
+  }
+}
+
 function claimPreopenedWorker(workerUrl) {
   const record = pendingPreopenedWorker;
 
   if (!record || record.workerUrl !== workerUrl) {
-    return;
+    return null;
+  }
+
+  if (claimedPreopenedWorker && claimedPreopenedWorker !== record) {
+    closeClaimedPreopenedWorker().catch(() => {});
   }
 
   pendingPreopenedWorker = null;
   record.state = "claimed";
+  claimedPreopenedWorker = record;
+  return record;
 }
 
 async function enqueueVideo(videoId, sourceUrl, title, extra) {
@@ -719,6 +771,7 @@ async function clearQueue() {
   await setQueue([]);
   await abortActiveWorker(new Error(QUEUE_CLEARED_ERROR));
   await closePreopenedWorker();
+  await closeClaimedPreopenedWorker();
 
   if (retainedWorker) {
     await closeWorkerQuietly(retainedWorker);
@@ -831,7 +884,7 @@ async function abortActiveWorker(error) {
 }
 
 async function stopCurrentWorker() {
-  if (!activeWorker && !retainedWorker) {
+  if (!activeWorker && !retainedWorker && !pendingPreopenedWorker && !claimedPreopenedWorker) {
     return false;
   }
 
@@ -842,6 +895,8 @@ async function stopCurrentWorker() {
   await updateSettings({ queuePaused: true });
 
   await abortActiveWorker(new Error(STOPPED_BY_USER_ERROR));
+  await closePreopenedWorker();
+  await closeClaimedPreopenedWorker();
 
   if (retainedWorker) {
     await closeWorkerQuietly(retainedWorker);
@@ -872,6 +927,12 @@ async function retainWorkerForNextItem(worker) {
   try {
     const tab = await extensionApi.tabs.get(worker.tabId);
     const workerWindow = await extensionApi.windows.get(worker.windowId);
+
+    if (!workerWindow || workerWindow.type !== "popup" || !tab || tab.windowId !== worker.windowId) {
+      retainedWorker = null;
+      return false;
+    }
+
     retainedWorker = {
       windowId: worker.windowId,
       tabId: worker.tabId,
@@ -902,15 +963,30 @@ async function useRetainedWorkerWindow(url) {
   const worker = retainedWorker;
   retainedWorker = null;
 
+  let existingTab;
+  let workerWindow;
+
+  try {
+    existingTab = await extensionApi.tabs.get(worker.tabId);
+    workerWindow = await extensionApi.windows.get(worker.windowId);
+  } catch {
+    return null;
+  }
+
+  if (
+    !workerWindow ||
+    workerWindow.type !== "popup" ||
+    !existingTab ||
+    existingTab.windowId !== worker.windowId
+  ) {
+    return null;
+  }
+
   try {
     const tab = await extensionApi.tabs.update(worker.tabId, {
       url,
-      active: true,
       muted: true
     });
-    await extensionApi.windows.update(worker.windowId, {
-      focused: true
-    }).catch(() => {});
     await waitForTabVideoUrl(tab.id, getRequiredVideoIdFromUrl(url), 30000);
 
     return {
@@ -1010,12 +1086,14 @@ async function notifyContentQueueState() {
   const settings = await getSettings();
   const state = {
     type: "queue-state",
+    workerMode: settings.workerMode,
     activeCount: getActiveQueueCount(queue),
     hasActiveWorker: Boolean(activeWorker || retainedWorker),
     queuePaused: settings.queuePaused,
     waitingForDirectOpen: settings.waitingForDirectOpen
   };
   const stateKey = JSON.stringify([
+    state.workerMode,
     state.activeCount,
     state.hasActiveWorker,
     state.queuePaused,
@@ -1064,7 +1142,7 @@ async function handleMenuClick(info, tab) {
   }
 }
 
-async function handleRuntimeMessage(message) {
+async function handleRuntimeMessage(message, sender) {
   if (!message || typeof message.type !== "string") {
     return undefined;
   }
@@ -1193,6 +1271,7 @@ async function handleRuntimeMessage(message) {
     const settings = await getSettings();
 
     return {
+      workerMode: settings.workerMode,
       activeCount: getActiveQueueCount(queue),
       hasActiveWorker: Boolean(activeWorker || retainedWorker),
       queuePaused: settings.queuePaused,
@@ -1314,14 +1393,18 @@ async function handleRuntimeMessage(message) {
   }
 
   if (message.type === "focus-worker-tab") {
-    await focusWorkerTab();
+    if (isMessageFromActiveWorker(message, sender)) {
+      await focusWorkerTab();
+    }
     return {
       ok: true
     };
   }
 
   if (message.type === "release-worker-tab") {
-    await releaseWorkerTab();
+    if (isMessageFromActiveWorker(message, sender)) {
+      await releaseWorkerTab();
+    }
     return {
       ok: true
     };
@@ -1367,6 +1450,19 @@ async function closeTabQuietly(tabId) {
   }
 }
 
+async function isPopupWindow(windowId) {
+  if (!windowId) {
+    return false;
+  }
+
+  try {
+    const win = await extensionApi.windows.get(windowId);
+    return Boolean(win && win.type === "popup");
+  } catch {
+    return false;
+  }
+}
+
 async function closeWorkerQuietly(worker) {
   if (!worker) {
     return;
@@ -1377,18 +1473,41 @@ async function closeWorkerQuietly(worker) {
   }
 
   if (worker.windowId && worker.ownsWindow !== false) {
-    await rememberWorkerWindowBounds(worker);
+    const win = await extensionApi.windows.get(worker.windowId).catch(() => null);
 
-    try {
-      await extensionApi.windows.remove(worker.windowId);
+    if (win && win.type === "popup") {
+      await rememberWorkerWindowBounds(worker);
+
+      try {
+        await extensionApi.windows.remove(worker.windowId);
+        return;
+      } catch {
+        // Fall back to tab removal below when the window is already gone.
+      }
+    } else if (win) {
       return;
-    } catch {
-      // Fall back to tab removal below when the window is already gone.
     }
   }
 
   if (worker.tabId) {
-    await closeTabQuietly(worker.tabId);
+    if (worker.ownsWindow === false) {
+      await closeTabQuietly(worker.tabId);
+      return;
+    }
+
+    const tab = await extensionApi.tabs.get(worker.tabId).catch(() => null);
+
+    if (!tab) {
+      return;
+    }
+
+    const tabWin = tab.windowId
+      ? await extensionApi.windows.get(tab.windowId).catch(() => null)
+      : null;
+
+    if ((tabWin && tabWin.type === "popup") || isWorkerWatchUrl(tab.url || tab.pendingUrl)) {
+      await closeTabQuietly(worker.tabId);
+    }
   }
 }
 
@@ -1580,7 +1699,7 @@ async function createWorkerWindow(url) {
   const workerWindow = await extensionApi.windows.create({
     url,
     type: "popup",
-    focused: true,
+    focused: false,
     ...buildWindowGeometry(bounds)
   });
   await forceWorkerWindowBoundsRepeatedly(workerWindow.id, bounds);
@@ -1613,14 +1732,19 @@ async function findOpenedWorkerTab(workerUrl) {
 
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const tabs = await extensionApi.tabs.query({});
-    const matchingTab = tabs.find((candidate) => (
-      candidate.id &&
-      candidate.windowId &&
-      urlsMatchIgnoringEncoding(candidate.url || candidate.pendingUrl, workerUrl)
-    ));
 
-    if (matchingTab) {
-      return matchingTab;
+    for (const candidate of tabs) {
+      if (
+        !candidate.id ||
+        !candidate.windowId ||
+        !urlsMatchIgnoringEncoding(candidate.url || candidate.pendingUrl, workerUrl)
+      ) {
+        continue;
+      }
+
+      if (await isPopupWindow(candidate.windowId)) {
+        return candidate;
+      }
     }
 
     await delay(250);
@@ -1661,23 +1785,20 @@ async function settleWorkerWindowBounds(windowId, bounds) {
   for (let attempt = 0; attempt < WORKER_BOUNDS_SETTLE_ATTEMPTS; attempt += 1) {
     await delay(WORKER_BOUNDS_SETTLE_INTERVAL_MS);
 
-    const placed = await readWorkerWindowBounds(windowId);
+    const win = await extensionApi.windows.get(windowId).catch(() => null);
 
     // A null read means the window is already gone; stop rather than recreate
-    // geometry for a dead windowId.
-    if (!placed || matchesWorkerBounds(placed, bounds)) {
+    // geometry for a dead or non-popup windowId.
+    if (!win || win.type !== "popup") {
       return;
     }
 
-    await forceWorkerWindowBounds(windowId, bounds).catch(() => {});
-  }
-}
+    const placed = normalizeWorkerBounds(win);
+    if (matchesWorkerBounds(placed, bounds)) {
+      return;
+    }
 
-async function readWorkerWindowBounds(windowId) {
-  try {
-    return normalizeWorkerBounds(await extensionApi.windows.get(windowId));
-  } catch {
-    return null;
+    await forceWorkerWindowBounds(windowId, bounds, win.state).catch(() => {});
   }
 }
 
@@ -1705,10 +1826,12 @@ function matchesWorkerBounds(placed, expected) {
   );
 }
 
-async function forceWorkerWindowBounds(windowId, bounds) {
-  await extensionApi.windows.update(windowId, {
-    state: "normal"
-  }).catch(() => {});
+async function forceWorkerWindowBounds(windowId, bounds, currentState) {
+  if (currentState && currentState !== "normal") {
+    await extensionApi.windows.update(windowId, {
+      state: "normal"
+    }).catch(() => {});
+  }
 
   await extensionApi.windows.update(windowId, buildWindowGeometry(bounds));
 
@@ -1965,6 +2088,11 @@ function rejectWorker(worker, error) {
 
 
 function getStatusPlaybackMode(status) {
+  if (status === "unfocused-playback-confirmed") {
+    handlePlaybackModeChange("worker-window");
+    return "worker-window";
+  }
+
   const isForegroundAssist = (
     status === "foreground-assist-started" ||
     status === "foreground-assist-releasing" ||
@@ -1995,7 +2123,7 @@ function getPlaybackModeFromResult(result) {
 function getDebugSummary(result) {
   const mode = getPlaybackModeFromResult(result);
 
-  if (mode === "foreground-assisted") {
+  if (mode === "foreground-assisted" || mode === "worker-window") {
     return "Worker window playback was used";
   }
 
@@ -2010,6 +2138,22 @@ function handlePlaybackModeChange(mode) {
   activeWorker.playbackMode = mode;
 }
 
+function isMessageFromActiveWorker(message, sender) {
+  if (!activeWorker) {
+    return false;
+  }
+
+  if (message && message.itemId && activeWorker.itemId !== message.itemId) {
+    return false;
+  }
+
+  if (sender && sender.tab && sender.tab.id && activeWorker.tabId !== sender.tab.id) {
+    return false;
+  }
+
+  return true;
+}
+
 async function getActiveTab() {
   const tabs = await extensionApi.tabs.query({
     active: true,
@@ -2019,30 +2163,101 @@ async function getActiveTab() {
   return tabs[0] || null;
 }
 
+async function getLastFocusedWindow() {
+  if (extensionApi.windows && typeof extensionApi.windows.getLastFocused === "function") {
+    try {
+      return await extensionApi.windows.getLastFocused({ populate: true });
+    } catch {
+      return null;
+    }
+  }
+
+  const activeTab = await getActiveTab().catch(() => null);
+  if (!activeTab || !activeTab.windowId) {
+    return null;
+  }
+
+  try {
+    return await extensionApi.windows.get(activeTab.windowId);
+  } catch {
+    return null;
+  }
+}
+
 async function focusWorkerTab() {
   if (!activeWorker || !activeWorker.tabId) {
     return;
   }
 
-  if (!activeWorker.previousTabId) {
-    const previousTab = await getActiveTab();
-    activeWorker.previousTabId = previousTab && previousTab.id !== activeWorker.tabId
-      ? previousTab.id
-      : null;
-    activeWorker.previousWindowId = previousTab && previousTab.windowId !== activeWorker.windowId
-      ? previousTab.windowId
+  const worker = activeWorker;
+  let workerTab;
+
+  try {
+    workerTab = await extensionApi.tabs.get(worker.tabId);
+  } catch {
+    return;
+  }
+
+  if (!workerTab || !workerTab.id) {
+    return;
+  }
+
+  const focusedWindow = await getLastFocusedWindow();
+
+  if (
+    !worker.previousWindowId &&
+    focusedWindow &&
+    focusedWindow.focused !== false &&
+    focusedWindow.id !== workerTab.windowId
+  ) {
+    worker.previousWindowId = focusedWindow.id;
+  }
+
+  if (worker.ownsWindow !== false) {
+    worker.previousTabId = null;
+
+    if (workerTab.windowId) {
+      await extensionApi.windows.update(workerTab.windowId, {
+        focused: true
+      }).catch(() => {});
+    }
+
+    if (!workerTab.active) {
+      await extensionApi.tabs.update(workerTab.id, {
+        active: true
+      }).catch(() => {});
+    }
+
+    return;
+  }
+
+  if (!worker.previousTabId) {
+    const windowTabs = await extensionApi.tabs.query({
+      active: true,
+      windowId: workerTab.windowId
+    }).catch(() => []);
+    const currentTab = windowTabs[0] || await getActiveTab().catch(() => null);
+    worker.previousTabId = (
+      currentTab &&
+      currentTab.id !== workerTab.id &&
+      currentTab.windowId === workerTab.windowId
+    )
+      ? currentTab.id
       : null;
   }
 
-  if (activeWorker.windowId) {
-    await extensionApi.windows.update(activeWorker.windowId, {
+  if (
+    workerTab.windowId &&
+    (!focusedWindow || focusedWindow.id !== workerTab.windowId || focusedWindow.focused === false)
+  ) {
+    await extensionApi.windows.update(workerTab.windowId, {
       focused: true
     }).catch(() => {});
   }
 
-  await extensionApi.tabs.update(activeWorker.tabId, {
+  await extensionApi.tabs.update(workerTab.id, {
     active: true
-  });
+  }).catch(() => {});
 }
 
 async function releaseWorkerTab() {
@@ -2050,26 +2265,49 @@ async function releaseWorkerTab() {
     return;
   }
 
-  const workerTabId = activeWorker.tabId;
-  const previousTabId = activeWorker.previousTabId;
-  const previousWindowId = activeWorker.previousWindowId;
-  activeWorker.previousTabId = null;
-  activeWorker.previousWindowId = null;
+  const worker = activeWorker;
+  const workerTabId = worker.tabId;
+  const previousTabId = worker.previousTabId;
+  const previousWindowId = worker.previousWindowId;
+  worker.previousTabId = null;
+  worker.previousWindowId = null;
 
-  if (previousWindowId) {
+  const workerTab = workerTabId
+    ? await extensionApi.tabs.get(workerTabId).catch(() => null)
+    : null;
+  const workerWindow = workerTab && workerTab.windowId
+    ? await extensionApi.windows.get(workerTab.windowId).catch(() => null)
+    : null;
+
+  if (
+    previousWindowId &&
+    workerWindow &&
+    workerWindow.focused === true &&
+    previousWindowId !== workerWindow.id
+  ) {
     await extensionApi.windows.update(previousWindowId, {
       focused: true
     }).catch(() => {});
   }
 
-  if (previousTabId && previousTabId !== workerTabId) {
-    await extensionApi.tabs.update(previousTabId, {
-      active: true
-    }).catch(() => {});
+  if (
+    worker.ownsWindow === false &&
+    previousTabId &&
+    previousTabId !== workerTabId &&
+    workerTab &&
+    workerTab.active === true
+  ) {
+    const prevTab = await extensionApi.tabs.get(previousTabId).catch(() => null);
+
+    if (prevTab && prevTab.windowId === workerTab.windowId) {
+      await extensionApi.tabs.update(previousTabId, {
+        active: true
+      }).catch(() => {});
+    }
   }
 }
 
-async function setupWorker(item, settings, previousTab) {
+async function setupWorker(item, settings) {
   let tab = null;
   let workerWindowId = null;
   let requestedBounds = null;
@@ -2081,6 +2319,7 @@ async function setupWorker(item, settings, previousTab) {
     let workerWindow = await useRetainedWorkerWindow(targetUrl);
 
     if (workerWindow) {
+      await closeClaimedPreopenedWorker();
       tab = workerWindow.tab;
       workerWindowId = workerWindow.windowId;
       requestedBounds = workerWindow.requestedBounds;
@@ -2099,28 +2338,65 @@ async function setupWorker(item, settings, previousTab) {
       }).catch(() => {});
       await extensionApi.storage.local.set({ [WAITING_FOR_DIRECT_OPEN_KEY]: false });
     } else {
-      tab = await findOpenedWorkerTab(item.openedWorkerUrl);
-      if (tab) {
-        workerWindowId = tab.windowId;
-        if (!isWorkerWatchUrl(tab.url || tab.pendingUrl) || !urlsMatchIgnoringEncoding(tab.url || tab.pendingUrl, targetUrl)) {
-          tab = await extensionApi.tabs.update(tab.id, { url: targetUrl, active: true, muted: true });
+      if (
+        claimedPreopenedWorker &&
+        urlsMatchIgnoringEncoding(claimedPreopenedWorker.workerUrl, item.openedWorkerUrl)
+      ) {
+        const claimed = claimedPreopenedWorker;
+        claimedPreopenedWorker = null;
+
+        if (claimed.createPromise) {
+          await claimed.createPromise.catch(() => null);
         }
-        const openedWindow = await extensionApi.windows.get(workerWindowId);
-        requestedBounds = normalizeWorkerBounds(openedWindow);
-        await updateQueueItem(item.id, {}, {
-          event: `content-window-open-attached-${formatBounds(requestedBounds)}`,
-          elapsedMs: null
-        }).catch(() => {});
-      } else {
-        workerWindow = await createWorkerWindow(targetUrl);
-        tab = workerWindow.tab;
-        workerWindowId = workerWindow.windowId;
-        requestedBounds = workerWindow.requestedBounds;
-        await updateQueueItem(item.id, {}, {
-          event: `direct-window-not-found-created-${formatBounds(requestedBounds)}`,
-          elapsedMs: null
-        }).catch(() => {});
-        await extensionApi.storage.local.set({ [WAITING_FOR_DIRECT_OPEN_KEY]: false });
+
+        if (claimed.windowId && await isPopupWindow(claimed.windowId)) {
+          workerWindowId = claimed.windowId;
+          const populated = await extensionApi.windows.get(workerWindowId, {
+            populate: true
+          }).catch(() => null);
+          tab = (populated && populated.tabs && populated.tabs[0]) || claimed.tab || null;
+
+          if (tab && tab.windowId !== workerWindowId) {
+            tab = null;
+          }
+
+          if (tab) {
+            if (!isWorkerWatchUrl(tab.url || tab.pendingUrl) || !urlsMatchIgnoringEncoding(tab.url || tab.pendingUrl, targetUrl)) {
+              tab = await extensionApi.tabs.update(tab.id, { url: targetUrl, muted: true });
+            }
+            requestedBounds = claimed.requestedBounds || normalizeWorkerBounds(populated);
+            await updateQueueItem(item.id, {}, {
+              event: `preopened-worker-attached-${formatBounds(requestedBounds)}`,
+              elapsedMs: null
+            }).catch(() => {});
+          }
+        }
+      }
+
+      if (!tab) {
+        tab = await findOpenedWorkerTab(item.openedWorkerUrl);
+        if (tab) {
+          workerWindowId = tab.windowId;
+          if (!isWorkerWatchUrl(tab.url || tab.pendingUrl) || !urlsMatchIgnoringEncoding(tab.url || tab.pendingUrl, targetUrl)) {
+            tab = await extensionApi.tabs.update(tab.id, { url: targetUrl, muted: true });
+          }
+          const openedWindow = await extensionApi.windows.get(workerWindowId);
+          requestedBounds = normalizeWorkerBounds(openedWindow);
+          await updateQueueItem(item.id, {}, {
+            event: `content-window-open-attached-${formatBounds(requestedBounds)}`,
+            elapsedMs: null
+          }).catch(() => {});
+        } else {
+          workerWindow = await createWorkerWindow(targetUrl);
+          tab = workerWindow.tab;
+          workerWindowId = workerWindow.windowId;
+          requestedBounds = workerWindow.requestedBounds;
+          await updateQueueItem(item.id, {}, {
+            event: `direct-window-not-found-created-${formatBounds(requestedBounds)}`,
+            elapsedMs: null
+          }).catch(() => {});
+          await extensionApi.storage.local.set({ [WAITING_FOR_DIRECT_OPEN_KEY]: false });
+        }
       }
     }
   } else {
@@ -2139,9 +2415,7 @@ async function setupWorker(item, settings, previousTab) {
     tab,
     workerWindowId,
     requestedBounds,
-    ownsWindow,
-    previousTabId: previousTab && previousTab.id !== tab.id ? previousTab.id : null,
-    previousWindowId: previousTab && previousTab.windowId !== workerWindowId ? previousTab.windowId : null
+    ownsWindow
   };
 }
 
@@ -2219,10 +2493,9 @@ async function runQueueItem(item) {
     });
     await notifyQueueUpdated({ item: runningItem });
 
-    const previousTab = await getActiveTab();
     const settings = await getSettings();
 
-    const workerSetup = await setupWorker(item, settings, previousTab);
+    const workerSetup = await setupWorker(item, settings);
     tab = workerSetup.tab;
     workerWindowId = workerSetup.workerWindowId;
     ownsWindow = workerSetup.ownsWindow;
@@ -2235,8 +2508,8 @@ async function runQueueItem(item) {
       ownsWindow,
       requestedBounds: workerSetup.requestedBounds,
       lastStatus: settings.workerMode === "window" ? "window-created" : "tab-created",
-      previousTabId: workerSetup.previousTabId,
-      previousWindowId: workerSetup.previousWindowId
+      previousTabId: null,
+      previousWindowId: null
     };
 
     await extensionApi.tabs.update(tab.id, { muted: true });
@@ -2436,8 +2709,8 @@ extensionApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   muteWorkerTabIfNeeded(tabId, changeInfo.url || (tab && tab.url)).catch(console.error);
 });
 
-extensionApi.runtime.onMessage.addListener((message) => {
-  return handleRuntimeMessage(message);
+extensionApi.runtime.onMessage.addListener((message, sender) => {
+  return handleRuntimeMessage(message, sender);
 });
 
 registerContextMenu();

@@ -54,24 +54,6 @@ const MENU_CONTAINER_SELECTOR = [
 
 const SCAN_CONTAINER_SELECTOR = SCAN_CONTAINER_TYPES.join(",");
 
-let workerWindowBounds = null;
-
-function buildWorkerWindowFeatures(bounds) {
-  const features = [
-    "popup=yes",
-    "noopener",
-    "noreferrer",
-    `width=${bounds.width}`,
-    `height=${bounds.height}`
-  ];
-
-  if (Number.isFinite(bounds.left) && Number.isFinite(bounds.top)) {
-    features.push(`left=${bounds.left}`, `top=${bounds.top}`);
-  }
-
-  return features.join(",");
-}
-
 let lastMenuVideoUrl = null;
 let lastMenuVideoTitle = "";
 let pendingOpenedWorkerUrl = null;
@@ -84,35 +66,6 @@ function refreshDirectOpenState() {
     .then(updateDirectOpenState)
     .catch(() => {});
 }
-
-function applyWorkerWindowBounds(saved) {
-  if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
-    workerWindowBounds = {
-      left: saved.left,
-      top: saved.top,
-      width: saved.width || DEFAULT_WORKER_WINDOW_SIZE.width,
-      height: saved.height || DEFAULT_WORKER_WINDOW_SIZE.height
-    };
-    return;
-  }
-
-  workerWindowBounds = null;
-}
-
-extensionApi.storage.local.get("workerWindowBounds").then((result) => {
-  applyWorkerWindowBounds(result.workerWindowBounds);
-}).catch(() => {});
-
-// The saved position changes whenever a worker window is closed or the user
-// drags one, which is usually after this tab loaded. Without this the
-// window.open() fallback keeps aiming at the position from page load.
-extensionApi.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !changes.workerWindowBounds) {
-    return;
-  }
-
-  applyWorkerWindowBounds(changes.workerWindowBounds.newValue);
-});
 
 const MONTHS = {
   jan: 0,
@@ -156,6 +109,7 @@ const MONTHS = {
 function updateDirectOpenState(state) {
   canOpenWorkerWindow = Boolean(
     state &&
+    state.workerMode !== "tab" &&
     !state.hasActiveWorker &&
     !state.queuePaused &&
     (
@@ -1120,22 +1074,6 @@ function getFallbackVideoUrl() {
   return null;
 }
 
-function openWorkerWindow(workerUrl) {
-  if (!workerUrl) {
-    return null;
-  }
-
-  try {
-    return window.open(
-      workerUrl,
-      "ytwm-worker",
-      buildWorkerWindowFeatures(workerWindowBounds || DEFAULT_WORKER_WINDOW_SIZE)
-    );
-  } catch {
-    return null;
-  }
-}
-
 let preopenCancelTimer = 0;
 
 function clearPreopenCancelTimer() {
@@ -1161,33 +1099,18 @@ async function enqueueDirectOpen(url, title) {
   clearPreopenCancelTimer();
   const workerUrl = buildWorkerUrl(url);
   const preopened = Boolean(workerUrl) && pendingOpenedWorkerUrl === workerUrl;
-  let openedWorkerWindow = null;
-
-  if (!preopened && canOpenWorkerWindow) {
-    openedWorkerWindow = openWorkerWindow(workerUrl);
-
-    if (openedWorkerWindow) {
-      canOpenWorkerWindow = false;
-    }
-  }
 
   pendingOpenedWorkerUrl = null;
 
   const response = await extensionApi.runtime.sendMessage({
-    type: preopened || openedWorkerWindow
+    type: preopened
       ? "enqueue-video-url-with-opened-worker"
       : "enqueue-video-url",
     url,
     title,
     workerUrl,
-    openedWorkerUrl: workerUrl
+    openedWorkerUrl: preopened ? workerUrl : null
   });
-
-  // The background owns any window it preopened and closes it itself. It only
-  // asks us to close a window this script opened directly.
-  if (openedWorkerWindow && response && response.closeOpenedWorker) {
-    openedWorkerWindow.close();
-  }
 
   if (response && response.ok === false) {
     refreshDirectOpenState();
